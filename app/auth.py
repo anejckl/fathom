@@ -5,6 +5,8 @@ from fastapi import Cookie, HTTPException, Request
 _USER     = os.getenv("FATHOM_USER", "admin")
 _PASSWORD = os.getenv("FATHOM_PASSWORD", "")
 _MAX_AGE  = 7 * 86400
+# Lets another service read logs without a login. GET only, so it cannot change filters or alerts.
+_READ_TOKEN = os.getenv("FATHOM_READ_TOKEN", "")
 
 AUTH_DISABLED = not _PASSWORD
 
@@ -46,5 +48,8 @@ def require_auth(request: Request, fathom_session: str | None = Cookie(default=N
     if AUTH_DISABLED:
         return
     if fathom_session and verify_session(fathom_session):
+        return
+    given = request.headers.get("authorization", "")
+    if _READ_TOKEN and request.method == "GET" and secrets.compare_digest(given.encode(), f"Bearer {_READ_TOKEN}".encode()):
         return
     raise HTTPException(status_code=302, headers={"Location": "/login"})

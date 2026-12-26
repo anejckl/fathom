@@ -243,11 +243,11 @@ async def health():
 @app.get("/api/logs")
 async def logs(
     container: str = None, level: str = None, project: str = None,
-    since: int = None, until: int = None, limit: int = 300, offset: int = 0,
+    since: int = None, until: int = None, limit: int = 300, offset: int = 0, q: str = None,
     _=Depends(require_auth)
 ):
     return db.get_logs(container=container, level=level, project=project,
-                       since=since, until=until, limit=limit, offset=offset)
+                       since=since, until=until, limit=limit, offset=offset, q=q)
 
 @app.get("/api/search")
 async def search(q: str = "", limit: int = 200, _=Depends(require_auth)):

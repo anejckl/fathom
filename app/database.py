@@ -110,8 +110,19 @@ def insert_log(timestamp, container, image, project, level, line, parsed_msg, st
         c.execute("INSERT INTO logs_fts(rowid,line,container,parsed_msg) VALUES(?,?,?,?)",
                   (rowid, line, container, parsed_msg or ""))
 
-def get_logs(container=None, level=None, project=None, since=None, until=None, limit=300, offset=0):
+def last_log_ts(container):
+    """Newest stored log line. Lifecycle events are skipped: a start event is newer than the first lines."""
+    with conn() as c:
+        return c.execute("SELECT MAX(timestamp) FROM logs WHERE container=? AND stream!='event'", (container,)).fetchone()[0]
+
+def fts_words(q):
+    """Plain user text -> FTS5 query: every word must match, as a prefix. Operators lose their meaning."""
+    return ' '.join(f'"{w}"*' for w in re.findall(r'\w+', q or ''))
+
+def get_logs(container=None, level=None, project=None, since=None, until=None, limit=300, offset=0, q=None):
     clauses, params = [], []
+    if fts_words(q):
+        clauses.append("id IN (SELECT rowid FROM logs_fts WHERE logs_fts MATCH ?)"); params.append(fts_words(q))
     if container: clauses.append("container=?"); params.append(container)
     if level:     clauses.append("level=?");     params.append(level)
     if project:   clauses.append("project=?");   params.append(project)
@@ -120,7 +131,7 @@ def get_logs(container=None, level=None, project=None, since=None, until=None, l
     where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
     with conn() as c:
         rows = c.execute(
-            f"SELECT * FROM logs {where} ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM logs {where} ORDER BY timestamp DESC, id DESC LIMIT ? OFFSET ?",
             params + [limit, offset]
         ).fetchall()
     return [dict(r) for r in rows]
