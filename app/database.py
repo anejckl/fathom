@@ -100,6 +100,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
         for p in DEFAULT_FILTERS:
             c.execute("INSERT OR IGNORE INTO filters(container,pattern) VALUES(NULL,?)", (p,))
 
+# Called with every stored row, from whichever thread stored it. Set by main to feed the live view.
+on_insert = None
+
 def insert_log(timestamp, container, image, project, level, line, parsed_msg, stream):
     with conn() as c:
         cur = c.execute(
@@ -109,6 +112,10 @@ def insert_log(timestamp, container, image, project, level, line, parsed_msg, st
         rowid = cur.lastrowid
         c.execute("INSERT INTO logs_fts(rowid,line,container,parsed_msg) VALUES(?,?,?,?)",
                   (rowid, line, container, parsed_msg or ""))
+    if on_insert:
+        on_insert({"id": rowid, "timestamp": timestamp, "container": container, "image": image,
+                   "project": project, "level": level, "line": line, "parsed_msg": parsed_msg,
+                   "stream": stream})
 
 def last_log_ts(container):
     """Newest stored log line. Lifecycle events are skipped: a start event is newer than the first lines."""
@@ -118,6 +125,16 @@ def last_log_ts(container):
 def fts_words(q):
     """Plain user text -> FTS5 query: every word must match, as a prefix. Operators lose their meaning."""
     return ' '.join(f'"{w}"*' for w in re.findall(r'\w+', q or ''))
+
+def lines_at(container, timestamp):
+    """The lines already stored for one second, so that resuming inside it neither repeats nor loses any."""
+    with conn() as c:
+        rows = c.execute("SELECT line FROM logs WHERE timestamp=? AND container=? AND stream!='event'", (timestamp, container)).fetchall()
+    return [r[0] for r in rows]
+
+def _fts_literal(q):
+    """Plain user text -> FTS5 query. Each word is a quoted prefix, so 192.168.1.50 or a-b match as written."""
+    return ' '.join('"' + w.replace('"', '""') + '"*' for w in q.split() if re.search(r'\w', w))
 
 def get_logs(container=None, level=None, project=None, since=None, until=None, limit=300, offset=0, q=None):
     clauses, params = [], []
@@ -142,10 +159,12 @@ def get_distinct_containers():
     return [r[0] for r in rows if r[0]]
 
 def fts_search(q, limit=200, since=None, until=None, level=None, container=None):
-    # Enable prefix matching for simple queries (no FTS5 operators present)
-    fts_q = q
-    if q and not any(ch in q for ch in ('"', '*', ':', '(')) and q.upper() not in ('AND', 'OR', 'NOT'):
-        fts_q = ' '.join(w + '*' for w in q.split() if w)
+    # Text with FTS5 operators runs as written; if it is not a valid query, it is searched as plain text
+    q = q.replace("\0", " ")
+    literal = _fts_literal(q)
+    if not literal:
+        return []
+    fts_q = q if any(ch in q for ch in '"*:(') else literal
     with conn() as c:
         sql = """SELECT l.* FROM logs_fts f
                  JOIN logs l ON l.id = f.rowid
@@ -165,7 +184,12 @@ def fts_search(q, limit=200, since=None, until=None, level=None, container=None)
             params.append(container)
         sql += " ORDER BY l.timestamp DESC LIMIT ?"
         params.append(limit)
-        rows = c.execute(sql, params).fetchall()
+        try:
+            rows = c.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            if fts_q == literal:
+                raise
+            rows = c.execute(sql, [literal] + params[1:]).fetchall()
     return [dict(r) for r in rows]
 
 def get_context(log_id, container, window=20):

@@ -2,7 +2,7 @@ import asyncio, logging
 import docker
 from database import insert_log
 from sources.events import collect_events
-from sources.logs import tail_container
+from sources.logs import TAIL_POOL, tail_container
 
 log = logging.getLogger("fathom.collector")
 
@@ -22,33 +22,29 @@ def _get_container_meta(name: str):
         return "", None
 
 async def _start_tail(name: str):
-    if name in _tail_tasks and not _tail_tasks[name].done():
+    old = _tail_tasks.get(name)
+    if old and not old.done() and not _stop_events[name].is_set():
         return
-    image, project = _get_container_meta(name)
-    stop_ev = asyncio.Event()
-    _stop_events[name] = stop_ev
-    task = asyncio.create_task(
-        tail_container(name, image, project, insert_log, stop_ev),
-        name=f"tail-{name}"
-    )
-    _tail_tasks[name] = task
+    stop_ev = _stop_events[name] = asyncio.Event()
+    _tail_tasks[name] = asyncio.create_task(_run_tail(name, old, stop_ev), name=f"tail-{name}")
     log.info("Started tail for %s", name)
 
+async def _run_tail(name: str, old: asyncio.Task | None, stop_ev: asyncio.Event):
+    # The previous run may still be storing its last lines. The new tail resumes after them.
+    if old and not old.done():
+        await asyncio.wait({old}, timeout=10)
+        if not old.done():
+            old.cancel()
+            await asyncio.wait({old}, timeout=10)
+    image, project = await asyncio.get_running_loop().run_in_executor(TAIL_POOL, _get_container_meta, name)
+    await tail_container(name, image, project, insert_log, stop_ev)
+
 async def _stop_tail(name: str):
+    # Not cancelled: Docker ends the stream itself, after the lines that say why the container died.
     if name in _stop_events:
         _stop_events[name].set()
-    if name in _tail_tasks:
-        _tail_tasks[name].cancel()
-    log.info("Stopped tail for %s", name)
+    log.info("Stopping tail for %s", name)
 
 async def start_collector():
-    # tail all currently running containers
-    try:
-        client = docker.DockerClient(base_url="unix://var/run/docker.sock")
-        for c in client.containers.list():
-            await _start_tail(c.name)
-    except Exception as e:
-        log.error("Failed to enumerate containers: %s", e)
-
-    # stream lifecycle events, hooking start/stop
+    # starts a tail for every running container on each connect, then follows start/stop events
     await collect_events(insert_log, on_container_start=_start_tail, on_container_stop=_stop_tail)

@@ -16,7 +16,7 @@ def clean():
 
 
 def fake_docker(monkeypatch, logs):
-    container = types.SimpleNamespace(logs=logs)
+    container = types.SimpleNamespace(logs=logs, reload=lambda: None, status="exited", attrs={"Config": {"Tty": False}, "Created": "2020-01-01T00:00:00.123456789Z"})
     client = types.SimpleNamespace(containers=types.SimpleNamespace(get=lambda n: container))
     monkeypatch.setitem(sys.modules, "docker", types.SimpleNamespace(DockerClient=lambda **k: client))
 
@@ -50,7 +50,7 @@ def test_resumes_after_last_stored_line_ignoring_events(tmp_db, monkeypatch):
     db.insert_log(2000, "web", "", None, "info", "Container start: web", None, "event")
     asyncio.run(logs_mod.tail_container("web", "", None, None, threading.Event()))
     asyncio.run(logs_mod.tail_container("new", "", None, None, threading.Event()))
-    assert calls[0]["since"] == 1001
+    assert calls[0]["since"] == 1000
     assert "since" not in calls[1] and calls[1]["tail"] == 100
 
 
@@ -58,13 +58,14 @@ def test_skipped_lines_leave_a_notice(tmp_db, monkeypatch):
     monkeypatch.setattr(logs_mod, "RATE_LIMIT", 2)
     lines = [f"2026-12-26T10:00:{s:02d}Z line {s}".encode() for s in range(5)] + [b"2026-12-26T10:02:00Z later"]
     got = []
-    logs_mod._consume(iter(lines), "web", "", None, lambda *a: got.append(a[5]), threading.Event())
+    logs_mod._consume(iter(lines), "web", "", None, lambda *a: got.append(a[5]))
     assert got == ["line 0", "line 1", "[fathom] 3 lines not stored (limit is 2 per minute)", "later"]
 
 
 def test_restart_event_reaches_the_main_loop(monkeypatch):
     event = {"Action": "start", "time": 1, "Actor": {"Attributes": {"name": "web"}}}
-    monkeypatch.setattr(events, "DockerClient", lambda **k: types.SimpleNamespace(events=lambda **kw: [event]))
+    monkeypatch.setattr(events, "DockerClient", lambda **k: types.SimpleNamespace(
+        events=lambda **kw: [event], containers=types.SimpleNamespace(list=lambda **k: [])))
     started = []
 
     async def on_start(name):

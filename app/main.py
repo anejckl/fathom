@@ -1,6 +1,7 @@
 import asyncio, json, logging, os, time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, Query, Depends
+from typing import Annotated
+from fastapi import FastAPI, Request, Path, Query, Depends
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -21,27 +22,30 @@ RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))
 # SSE broadcast queue
 _subscribers: list[asyncio.Queue] = []
 
-_orig_insert = db.insert_log
-def _insert_and_broadcast(*args, **kwargs):
-    _orig_insert(*args, **kwargs)
-    entry = dict(zip(
-        ["timestamp","container","image","project","level","line","parsed_msg","stream"],
-        args
-    ))
+def _publish(entry):
     for q in list(_subscribers):
         try: q.put_nowait(entry)
         except asyncio.QueueFull: pass
 
-db.insert_log = _insert_and_broadcast
+def _broadcaster(loop):
+    """Rows are stored from the tail threads, but asyncio queues may only be touched from the loop."""
+    def broadcast(entry):
+        if not _subscribers:
+            return
+        try: loop.call_soon_threadsafe(_publish, entry)
+        except RuntimeError: pass  # loop already closed, shutting down
+    return broadcast
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
     init_secret(conn)
+    db.on_insert = _broadcaster(asyncio.get_running_loop())
     collector_task = asyncio.create_task(start_collector())
     alerter_task   = asyncio.create_task(run_alerter(conn))
     sweep_task     = asyncio.create_task(_sweep_loop())
     yield
+    db.on_insert = None
     collector_task.cancel()
     alerter_task.cancel()
     sweep_task.cancel()
@@ -59,6 +63,8 @@ _NL_STOPWORDS = frozenset({
     'what', 'which', 'when', 'how', 'did', 'does', 'show', 'me', 'find',
     'the', 'a', 'an', 'is', 'are', 'was', 'were', 'have', 'has', 'and',
     'or', 'in', 'on', 'at', 'for', 'to', 'do', 'get', 'any',
+    'log', 'logs', 'line', 'lines', 'message', 'messages', 'from', 'with', 'all',
+    'happen', 'happened', 'happening', 'there', 'since', 'past', 'minute', 'minutes',
 })
 _NL_TIME_WORDS = frozenset({
     'today', 'tonight', 'yesterday', 'hour', 'hours', 'night',
@@ -66,15 +72,15 @@ _NL_TIME_WORDS = frozenset({
 })
 import datetime as _dt
 _NL_TIME_PHRASES = [
-    (_re.compile(r'(\d+)\s+minutes?\s+ago'),  'N_min_ago'),
-    (_re.compile(r'(\d+)\s+hours?\s+ago'),    'N_hr_ago'),
-    (_re.compile(r'last\s+(\d+)\s+minutes?'), 'last_N_min'),
+    (_re.compile(r'(\d{1,6})\s+minutes?\s+ago'),  'N_min_ago'),
+    (_re.compile(r'(\d{1,6})\s+hours?\s+ago'),    'N_hr_ago'),
+    (_re.compile(r'last\s+(\d{1,6})\s+minutes?'), 'last_N_min'),
     (_re.compile(r'last\s+minute'),              'last_1_min'),
-    (_re.compile(r'last\s+(\d+)\s+hours?'),   'last_N_hr'),
+    (_re.compile(r'last\s+(\d{1,6})\s+hours?'),   'last_N_hr'),
     (_re.compile(r'last\s+hour'),                'last_1_hr'),
     (_re.compile(r'last\s+night'),               'last_night'),
     (_re.compile(r'last\s+week'),                'last_week'),
-    (_re.compile(r'last\s+(\d+)\s+days?'),    'last_N_days'),
+    (_re.compile(r'last\s+(\d{1,6})\s+days?'),    'last_N_days'),
     (_re.compile(r'\btonight\b'),              'tonight'),
     (_re.compile(r'\btoday\b'),                'today'),
     (_re.compile(r'\byesterday\b'),            'yesterday'),
@@ -119,7 +125,6 @@ def _nl_time_window(key, match=None):
     if key == 'recent':
         return now_ts - 1800, None  # last 30 minutes
     return now_ts - 3600, None
-_NL_STEMS = ('ing', 'ted', 'red', 'ed', 'es', 's')
 _NL_LEVEL_WORDS = frozenset({'error','errors','warning','warnings','warn','info','critical','crit','fatal'})
 _NL_LEVEL_PATTERNS = [
     (_re.compile(r'\b(error|errors|critical|crit|fatal)\b'), 'error'),
@@ -164,11 +169,7 @@ def _quick_nl_parse(q: str, known_containers=None) -> dict:
             continue
         if w in container_words:
             continue
-        for sfx in _NL_STEMS:
-            if w.endswith(sfx) and len(w) - len(sfx) >= 3:
-                w = w[:-len(sfx)]
-                break
-        result['search'] = w
+        result['search'] = w  # the index does the stemming
         break
     return result
 
@@ -196,6 +197,10 @@ button:hover{opacity:.9}
   <button type="submit">Sign in</button>
 </form>
 </body></html>"""
+
+# SQLite integers are 64-bit; anything larger is a bad request, not a server error
+Num = Annotated[int, Query(ge=0, le=2**62)]
+Limit = Annotated[int, Query(ge=1, le=10000)]
 
 app = FastAPI(title="Fathom", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -243,14 +248,14 @@ async def health():
 @app.get("/api/logs")
 async def logs(
     container: str = None, level: str = None, project: str = None,
-    since: int = None, until: int = None, limit: int = 300, offset: int = 0, q: str = None,
+    since: Num = None, until: Num = None, limit: Limit = 300, offset: Num = 0, q: str = None,
     _=Depends(require_auth)
 ):
     return db.get_logs(container=container, level=level, project=project,
                        since=since, until=until, limit=limit, offset=offset, q=q)
 
 @app.get("/api/search")
-async def search(q: str = "", limit: int = 200, _=Depends(require_auth)):
+async def search(q: str = "", limit: Limit = 200, _=Depends(require_auth)):
     if not q.strip():
         return db.get_logs(limit=limit)
     # Parse NL signals first — detects time/level/container before FTS5 fires
@@ -265,32 +270,23 @@ async def search(q: str = "", limit: int = 200, _=Depends(require_auth)):
     if has_nl:
         # Structured path: FTS5 keyword + DB filters for time/level/container
         if q_kw:
-            try:
-                results = db.fts_search(q_kw, limit=limit, since=q_since, until=q_until, level=q_level, container=q_container)
-            except Exception:
-                results = []
-            if results:
-                return results
+            return db.fts_search(q_kw, limit=limit, since=q_since, until=q_until, level=q_level, container=q_container)
         return db.get_logs(container=q_container, level=q_level, since=q_since, until=q_until, limit=limit)
     # Pure keyword — no NL signals detected, use raw FTS5
-    try:
-        results = db.fts_search(q, limit=limit)
-    except Exception:
-        results = []
-    if results:
+    results = db.fts_search(q, limit=limit)
+    # Ollama fallback — only for queries that look NL but quick parse missed.
+    # One or two words are a plain keyword search: no match means no results.
+    if results or len(q.split()) < 3:
         return results
-    # Ollama fallback — only for queries that look NL but quick parse missed
     loop = asyncio.get_event_loop()
     filters = await loop.run_in_executor(None, nl_to_filter, q)
-    o_since = int(time.time()) - int(filters["since_hours"]) * 3600 if "since_hours" in filters else None
-    o_kw = filters.get("search", "")
+    try: o_since = min(max(int(time.time() - float(filters.get("since_hours")) * 3600), 1), 2**62)
+    except (TypeError, ValueError, OverflowError): o_since = None
+    o_kw = filters.get("search")
     if o_kw:
-        try:
-            results = db.fts_search(o_kw, limit=limit, since=o_since)
-        except Exception:
-            results = []
-        if results:
-            return results
+        return db.fts_search(str(o_kw), limit=limit, since=o_since)
+    if not (filters.get("container") or filters.get("level") or o_since):
+        return []  # nothing understood: say so instead of showing unrelated lines
     return db.get_logs(
         container=filters.get("container"),
         level=filters.get("level"),
@@ -299,7 +295,7 @@ async def search(q: str = "", limit: int = 200, _=Depends(require_auth)):
     )
 
 @app.get("/api/context/{log_id}")
-async def context(log_id: int, container: str = Query(...), window: int = 20, _=Depends(require_auth)):
+async def context(log_id: Annotated[int, Path(ge=0, le=2**62)], container: str = Query(...), window: Limit = 20, _=Depends(require_auth)):
     return db.get_context(log_id, container, window)
 
 @app.get("/api/counts")
@@ -313,7 +309,7 @@ async def projects(_=Depends(require_auth)):
 @app.get("/api/stream")
 async def stream(request: Request, _=Depends(require_auth)):
     """SSE live log stream."""
-    q: asyncio.Queue = asyncio.Queue(maxsize=200)
+    q: asyncio.Queue = asyncio.Queue(maxsize=2000)
     _subscribers.append(q)
     async def gen():
         try:
@@ -374,7 +370,7 @@ async def delete_alert(rule_id: int, _=Depends(require_auth)):
     return {"ok": True}
 
 @app.get("/api/containers/status")
-async def containers_status(_=Depends(require_auth)):
+def containers_status(_=Depends(require_auth)):
     import docker as docker_sdk
     try:
         client = docker_sdk.DockerClient(base_url="unix://var/run/docker.sock")

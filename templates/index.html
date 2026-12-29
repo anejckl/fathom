@@ -228,6 +228,8 @@ main{flex:1;display:flex;flex-direction:column;overflow:hidden;position:relative
 let currentContainer = null, currentLevel = null, currentSearch = '', currentSince = 0;
 let searchTimer, refreshTimer;
 let isPaused = false, buffer = [], containerStatuses = {};
+let known = new Set();  // ids in the fetched list; the stream may still deliver them
+let loadSeq = 0, duringLoad = null;  // live lines that arrive while a list is being fetched
 
 // Auto-scroll
 const tl = () => document.getElementById('timeline');
@@ -274,7 +276,7 @@ function flushBuffer() {
 function showBanner(count) {
   const b = document.getElementById('new-lines-banner');
   b.style.display = 'block';
-  b.textContent = `${count} new line${count !== 1 ? 's' : ''} — click to show`;
+  b.textContent = `${count}${count >= 1000 ? '+' : ''} new line${count !== 1 ? 's' : ''} — click to show`;
 }
 function hideBanner() {
   document.getElementById('new-lines-banner').style.display = 'none';
@@ -303,16 +305,15 @@ function dayLabel(ts) {
   if (d >= yesterday) return 'Yesterday';
   return d.toLocaleDateString('en-GB', {weekday:'long', day:'numeric', month:'short'});
 }
-function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function esc(s) { return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 function renderEntry(ev) {
   const t = new Date(ev.timestamp*1000).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
   const displayLine = ev.parsed_msg || ev.line || '';
   const isJSON = ev.parsed_msg && ev.parsed_msg !== ev.line;
   const level = ev.level || 'info';
-  const safeContainer = esc(ev.container).replace(/'/g, "\\'");
   return `
-<div class="entry level-${level}" data-id="${ev.id}" data-container="${esc(ev.container)}" data-line="${esc(ev.line)}">
+<div class="entry level-${esc(level)}" data-id="${esc(ev.id)}" data-ts="${esc(ev.timestamp)}" data-container="${esc(ev.container)}" data-line="${esc(ev.line)}">
   <div class="entry-body">
     <div class="entry-line">${esc(displayLine)}</div>
     <div class="entry-meta">
@@ -323,10 +324,10 @@ function renderEntry(ev) {
     <div class="entry-detail">
       <div class="detail-actions">
         <button class="text-link" onclick="copyLine(event, this)">copy</button>
-        <button class="text-link" onclick="loadContext(event,${ev.id},'${safeContainer}')">context</button>
+        <button class="text-link" onclick="loadContext(event, this)">context</button>
       </div>
       <div class="raw-block">${esc(ev.line)}</div>
-      <div class="context-block" id="ctx-${ev.id}" style="display:none"></div>
+      <div class="context-block" style="display:none"></div>
     </div>
   </div>
   <div class="entry-time">${t}</div>
@@ -348,6 +349,9 @@ function copyLine(e, btn) {
 // Load logs
 async function loadLogs() {
   const timeline = tl();
+  const seq = ++loadSeq;
+  buffer = []; hideBanner();  // the fresh list already has these, or the new filter leaves them out
+  duringLoad = [];
   try {
     let url;
     if (currentSearch) {
@@ -360,7 +364,11 @@ async function loadLogs() {
       url = `/api/logs?${params}`;
     }
     const logs = await fetch(url).then(r => r.json());
-    if (!logs.length) {
+    if (seq !== loadSeq) return;  // a newer request has taken over
+    known = new Set(logs.map(l => l.id));
+    const late = duringLoad.filter(ev => !known.has(ev.id));
+    duringLoad = null;
+    if (!logs.length && !late.length) {
       timeline.innerHTML = '<div class="empty"><h3>No logs found</h3><p>Try a different filter or wait for new activity</p></div>';
       return;
     }
@@ -372,8 +380,11 @@ async function loadLogs() {
     }
     timeline.innerHTML = html;
     bindEntries(timeline);
+    late.forEach(showLive);
   } catch(e) {
-    timeline.innerHTML = `<div class="empty"><h3>Error loading logs</h3><p>${e.message}</p></div>`;
+    if (seq !== loadSeq) return;
+    duringLoad = null;
+    timeline.innerHTML = `<div class="empty"><h3>Error loading logs</h3><p>${esc(e.message)}</p></div>`;
   }
 }
 
@@ -407,14 +418,14 @@ async function loadSidebar() {
     containerStatuses = statuses;
     let html = '';
     for (const [fleet, containers] of Object.entries(projects)) {
-      html += `<div class="fleet-label">${fleet}</div>`;
+      html += `<div class="fleet-label">${esc(fleet)}</div>`;
       for (const name of containers) {
         const e = errors[name] || 0;
         const active = currentContainer === name ? 'active' : '';
         const status = statuses[name] || 'unknown';
         const isRunning = status === 'running';
         html += `<button class="container-btn ${active} ${isRunning ? '' : 'stopped'}"
-          onclick="selectContainer('${name.replace(/\\/g,'\\\\').replace(/'/g,"\\'")}')">
+          data-name="${esc(name)}" onclick="selectContainer(this.dataset.name)">
           <span class="container-name">${esc(name)}</span>
           ${e ? `<span class="err-count">${e}</span>` : ''}
         </button>`;
@@ -455,9 +466,11 @@ document.getElementById('search').addEventListener('input', e => {
 });
 
 // Context (Scope)
-async function loadContext(e, id, container) {
+async function loadContext(e, btn) {
   e.stopPropagation();
-  const box = document.getElementById(`ctx-${id}`);
+  const entry = btn.closest('.entry');
+  const {id, container} = entry.dataset;
+  const box = entry.querySelector('.context-block');
   if (box.style.display !== 'none') { box.style.display = 'none'; return; }
   box.style.display = 'block';
   box.innerHTML = '<div style="color:var(--subtext0);font-size:11px;padding:4px">Loading context...</div>';
@@ -465,7 +478,7 @@ async function loadContext(e, id, container) {
     const rows = await fetch(`/api/context/${id}?container=${encodeURIComponent(container)}`).then(r => r.json());
     box.innerHTML = rows.map(r => `<div class="ctx-line ${r.id==id?'ctx-match':''}">${esc(r.line||'')}</div>`).join('');
   } catch(err) {
-    box.innerHTML = `<div style="color:var(--red);font-size:11px">${err.message}</div>`;
+    box.innerHTML = `<div style="color:var(--red);font-size:11px">${esc(err.message)}</div>`;
   }
 }
 
@@ -475,7 +488,11 @@ function appendLiveEntry(ev) {
   const empty = timeline.querySelector('.empty');
   if (empty) timeline.innerHTML = '';
 
-  const today = dayLabel(Math.floor(Date.now()/1000));
+  // Backlog read after an outage belongs further down, where a reload puts it
+  const newest = timeline.querySelector('.entry');
+  if (newest && ev.timestamp < newest.dataset.ts - 60) return;
+
+  const today = dayLabel(ev.timestamp);
   const firstSep = timeline.querySelector('.day-sep');
   if (!firstSep || firstSep.textContent !== today) {
     const d = document.createElement('div');
@@ -495,13 +512,27 @@ function appendLiveEntry(ev) {
   if (sep && sep.nextSibling) timeline.insertBefore(entry, sep.nextSibling);
   else timeline.prepend(entry);
 
+  // a page left open all day must not grow without end
+  const entries = timeline.getElementsByClassName('entry');
+  if (entries.length > 1000) entries[entries.length - 1].remove();
+
   scrollToTop();
+}
+
+function showLive(ev) {
+  if (isPaused) {
+    buffer.push(ev);
+    if (buffer.length > 1000) buffer.shift();
+    showBanner(buffer.length);
+  } else appendLiveEntry(ev);
 }
 
 function startTide() {
   const dot = document.getElementById('live-dot');
   const es = new EventSource('/api/stream');
-  es.onopen = () => { if (!isPaused) dot.classList.add('connected'); dot.title = 'click to pause'; };
+  es.onopen = () => { if (!isPaused) dot.classList.add('connected'); dot.title = 'click to pause';
+    loadLogs();  // now that nothing new can be missed, fetch what came before
+  };
   es.onerror = () => {
     dot.classList.remove('connected');
     dot.title = 'reconnecting...';
@@ -511,17 +542,13 @@ function startTide() {
   es.onmessage = e => {
     try {
       const ev = JSON.parse(e.data);
-      if (currentSearch) return;
+      if (currentSearch || known.has(ev.id)) return;
       if (currentContainer && ev.container !== currentContainer) return;
       if (currentLevel && ev.level !== currentLevel) return;
       if (currentSince && ev.timestamp < currentSince) return;
 
-      if (isPaused) {
-        buffer.push(ev);
-        showBanner(buffer.length);
-        return;
-      }
-      appendLiveEntry(ev);
+      if (duringLoad) duringLoad.push(ev);
+      else showLive(ev);
     } catch(err) {}
   };
 }
@@ -571,7 +598,7 @@ async function loadAlerts() {
       <div class="rule-row">
         <div class="rule-info">
           <div class="rule-label">${esc(r.container)} &middot; ${esc(r.pattern)}</div>
-          <div class="rule-sub">${r.threshold} errors / ${r.window_minutes}min &rarr; ${esc(r.webhook_type)}</div>
+          <div class="rule-sub">${esc(r.threshold)} errors / ${esc(r.window_minutes)}min &rarr; ${esc(r.webhook_type)}</div>
         </div>
         <button class="del-btn" onclick="deleteAlert(${r.id})">Remove</button>
       </div>`).join('');

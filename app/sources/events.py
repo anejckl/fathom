@@ -11,14 +11,20 @@ async def collect_events(insert_fn, on_container_start=None, on_container_stop=N
     while True:
         try:
             await loop.run_in_executor(None, _stream_events, loop, insert_fn, on_container_start, on_container_stop)
+            log.warning("Events stream ended — reconnecting in 5s")
         except Exception as e:
             log.warning("Events stream error: %s — retrying in 5s", e)
-            await asyncio.sleep(5)
+        await asyncio.sleep(5)
 
 def _stream_events(loop, insert_fn, on_container_start, on_container_stop):
-    from database import insert_log
     client = DockerClient(base_url="unix://var/run/docker.sock")
-    for event in client.events(decode=True, filters={"type": "container"}):
+    stream = client.events(decode=True, filters={"type": "container"})
+    # Listed after subscribing, and on every reconnect, so a start in between is never missed.
+    # Stopped ones too: they may have written their last lines while nobody was listening.
+    if on_container_start:
+        for c in client.containers.list(all=True, ignore_removed=True):
+            asyncio.run_coroutine_threadsafe(on_container_start(c.name), loop)
+    for event in stream:
         action = event.get("Action", "")
         if action not in LIFECYCLE:
             continue
